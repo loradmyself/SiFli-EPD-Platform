@@ -27,6 +27,7 @@
 #include "platform/epd_operation_runtime.h"
 #include "platform/epd_resource_runtime.h"
 #include "ui/platform/epd_power.h"
+#include "ui/platform/epd_refresh.h"
 #include "boards/board_pm.h"
 #include "ui/launcher.h"
 #include "ui/ui_boot_logo.h"
@@ -321,7 +322,11 @@ int main(void)
 #ifdef RT_USING_FINSH
         phase_started = ui_duration_record(1, phase_started);
 #endif
-        if (!epd_power_display_parked()) lv_timer_handler();
+        if (!epd_power_display_parked())
+        {
+            epd_refresh_update_orientation();
+            lv_timer_handler();
+        }
 #ifdef RT_USING_FINSH
         phase_started = ui_duration_record(2, phase_started);
 #endif
@@ -337,7 +342,8 @@ int main(void)
         ui_duration_record(4, phase_started);
         ui_inspection_process();
 #endif
-        uint32_t ms = epd_power_display_parked() ? UINT32_MAX : epd_ui_schedule_next_delay();
+        uint32_t ms = epd_power_display_parked() ? UINT32_MAX :
+            ui_app_next_delay(epd_ui_schedule_next_delay());
         ms = app_service_ui_delay(ms);
         ms = epd_power_next_delay(ms);
         epd_power_wait(ms);

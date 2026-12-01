@@ -7,6 +7,7 @@
 #include "system_reset_guard.h"
 #include "epd_memory.h"
 #include "mem_section.h"
+#include "ui/ui_app.h"
 #include <string.h>
 #include <rthw.h>
 
@@ -42,6 +43,7 @@ bool wlan_network_id_equal(const wlan_network_id_t *a, const wlan_network_id_t *
 #define WAKE_STA_CHANGE 8u
 #define CFG_MAX_BYTES (16u + RT_WLAN_CFG_INFO_MAX * sizeof(struct rt_wlan_cfg_info))
 #define OPEN_RETRY_LIMIT 2u
+#define SLEEP_HANDOFF_RETRY_LIMIT 3u
 #define OPEN_RETRY_STEP_MS 750u
 
 typedef enum { CMD_NONE, CMD_SCAN, CMD_CONNECT, CMD_DISCONNECT, CMD_FORGET, CMD_AUTO,
@@ -568,6 +570,7 @@ static void refresh_snapshot(rt_err_t result)
         published.enabled = enabled; published.automatic = automatic;
         published.band = sta_band;
         published.connected = next.connected; published.ready = next.ready;
+        published.rssi_error = -RT_ENOMEM;
         published.suspended = sleep_hold && sleep_result == RT_EOK;
         published.operation = active_operation;
         published.scanning = active_operation == WLAN_OP_SCAN;
@@ -605,7 +608,7 @@ static void refresh_snapshot(rt_err_t result)
         next.rssi_error = radio_control(RT_WLAN_CMD_GET_RSSI, &rssi);
         if (next.rssi_error == RT_EOK)
         {
-            if (rssi <= 0 && rssi >= -127) next.current.rssi = (int16_t)rssi;
+            if (rssi < 0 && rssi >= -127) next.current.rssi = (int16_t)rssi;
             else next.rssi_error = -RT_EIO;
         }
         next.current.connected = true; next.current.ready = next.ready;
@@ -651,6 +654,7 @@ static void refresh_snapshot(rt_err_t result)
     wlan_network_t *old = published.networks;
     published = next;
     give();
+    if (changed) ui_app_status_changed();
     epd_app_free(old);
 }
 
@@ -1106,6 +1110,8 @@ static void wlan_worker(void *parameter)
     rt_err_t result = RT_EOK;
     bool ready_before = false, held_before = false;
     unsigned off_retries = 0, powersave_attempts = 0;
+    unsigned sleep_retries = 0;
+    uint32_t sleep_retry_epoch = 0;
     open_retry_t open_retry = {0};
     uint32_t received = 0;
     take(); update_power_permission(); give();
@@ -1161,6 +1167,12 @@ static void wlan_worker(void *parameter)
         background_work = command.background;
         bool on = enabled;
         bool sleeping = sleep_hold;
+        uint32_t handoff_epoch = operation_epoch;
+        if (!sleeping || sleep_retry_epoch != handoff_epoch)
+        {
+            sleep_retries = 0;
+            sleep_retry_epoch = handoff_epoch;
+        }
         if (on || sleeping) off_retries = 0;
         active_operation = command.kind != CMD_NONE ? operation_for(command.kind) :
             apply ? sleeping ? WLAN_OP_SUSPEND : WLAN_OP_ENABLE : WLAN_OP_NONE;
@@ -1177,7 +1189,6 @@ static void wlan_worker(void *parameter)
             if (sleeping) rt_kprintf("wlan: sleep handoff claim failed (%d)\n", result);
             take();
             if (reset) reset_result = result;
-            if (sleep_hold) sleep_result = result == -RT_EBUSY ? -RT_ERROR : result;
             give();
         }
         else if (reset)
@@ -1185,7 +1196,7 @@ static void wlan_worker(void *parameter)
             result = perform_reset();
             take(); reset_result = result; give();
         }
-        else if (apply && radio_seen && (!on || sleeping))
+        else if (apply && (sleeping || (radio_seen && !on)))
         {
             take(); bool capture = sleeping && sleep_capture;
             uint32_t capture_epoch = operation_epoch; give();
@@ -1217,11 +1228,6 @@ static void wlan_worker(void *parameter)
                 if (sleeping && result != RT_EOK)
                     rt_kprintf("wlan: sleep handoff SDIO/power failed (%d)\n", result);
             }
-            take();
-            /* EBUSY in the public result means work is still pending. A
-             * completed handoff that found a busy resource must abort sleep. */
-            if (sleep_hold) sleep_result = result == -RT_EBUSY ? -RT_ERROR : result;
-            give();
         }
         else if (command.kind != CMD_NONE || (apply && on && radio_seen && !held && !open_retry.pending))
         {
@@ -1290,6 +1296,17 @@ static void wlan_worker(void *parameter)
         /* CLAIM reserves the caller while waiting for the radio lock. Release
          * that reservation after a timeout too; another owner's is untouched. */
         if (apply) release_radio();
+        if (apply && sleeping && result == -RT_ENOSYS && wlan_radio_power_off_confirmed())
+            result = RT_EOK;
+        bool retry_sleep = false;
+        take();
+        if (apply && sleeping && !reset && sleep_hold && handoff_epoch == operation_epoch)
+        {
+            if (result != -RT_EBUSY) sleep_result = result;
+            else if (sleep_retries == SLEEP_HANDOFF_RETRY_LIMIT) sleep_result = -RT_ETIMEOUT;
+            else { ++sleep_retries; retry_sleep = true; }
+        }
+        give();
         /* A busy bus or an in-flight teardown can outlast the first attempt.
          * Keep the power veto in place while retrying the checked shutdown. */
         bool retry_off = apply && !on && !sleeping && !held &&
@@ -1309,13 +1326,18 @@ static void wlan_worker(void *parameter)
         give();
         if (auto_next && !rt_wlan_is_connected()) wake(WAKE_CHANGE);
         received = 0;
-        rt_int32_t wait = poll || retry_off ? rt_tick_from_millisecond(500) :
+        rt_int32_t wait = poll || retry_off || retry_sleep ? rt_tick_from_millisecond(500) :
             sample_radio ? rt_tick_from_millisecond(5000) : RT_WAITING_FOREVER;
         rt_int32_t open_wait = open_retry_wait(&open_retry, rt_tick_get());
         if (open_wait != RT_WAITING_FOREVER && (wait == RT_WAITING_FOREVER || open_wait < wait)) wait = open_wait;
         (void)rt_event_recv(&wakeup, WAKE_CHANGE | WAKE_COMMAND | WAKE_STA_CHANGE,
             RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, wait, &received);
-        if (retry_off) { take(); policy_dirty = true; give(); }
+        if (retry_off || retry_sleep)
+        {
+            take();
+            if (retry_off || (sleep_hold && handoff_epoch == operation_epoch)) policy_dirty = true;
+            give();
+        }
     }
 }
 
@@ -1420,6 +1442,7 @@ rt_err_t wlan_service_enable(bool on)
     if (!on) { ++operation_epoch; memset(&pending, 0, sizeof(pending)); }
     published.enabled = on; published.busy = true; ++published.revision;
     give();
+    ui_app_status_changed();
     if (!on) cancel_radio(WLAN_CANCEL_ALL);
     wake(WAKE_COMMAND);
     return RT_EOK;
@@ -1625,12 +1648,16 @@ rt_err_t wlan_service_forget(const wlan_network_id_t *id)
     command_t command = {.kind = CMD_FORGET, .id = *id}; return submit(&command);
 }
 
-rt_err_t wlan_service_radio_state(bool *on, bool *connected)
+rt_err_t wlan_service_radio_status(wlan_radio_status_t *out)
 {
-    if (!on || !connected) return -RT_EINVAL;
-    *on = *connected = false;
+    if (!out) return -RT_EINVAL;
+    *out = (wlan_radio_status_t){0};
     if (!worker) return -RT_ENOSYS;
-    take(); *on = enabled; *connected = enabled && published.ready; give();
+    take();
+    out->enabled = enabled;
+    out->connected = enabled && published.ready && !published.suspended;
+    if (out->connected && published.rssi_error == RT_EOK) out->rssi = published.current.rssi;
+    give();
     return RT_EOK;
 }
 
@@ -1683,14 +1710,13 @@ void wlan_service_resume_for_reset(void)
 
 rt_err_t wlan_service_suspend(void)
 {
-    if (!worker) return -RT_ENOSYS;
+    if (!worker) return wlan_radio_power_off_confirmed() ? RT_EOK : -RT_ENOSYS;
     take();
     /* Reject before changing the epoch or cancelling driver work: an accepted
      * AP start must finish, and an active AP belongs to its explicit owner. */
     if (hotspot.active || pending.kind == CMD_AP_START ||
         active_operation == WLAN_OP_HOTSPOT_START)
     { give(); return -RT_EBUSY; }
-    if (!capabilities.suspend || !published.available) { give(); return -RT_ENOSYS; }
     if (!sleep_hold)
     {
         sleep_hold = true; sleep_result = -RT_EBUSY; policy_dirty = true; ++operation_epoch;
@@ -1703,7 +1729,10 @@ rt_err_t wlan_service_suspend(void)
     give(); cancel_radio(WLAN_CANCEL_ALL); wake(WAKE_COMMAND); return RT_EOK;
 }
 rt_err_t wlan_service_suspend_result(void)
-{ if (!worker) return -RT_ENOSYS; take(); rt_err_t result = sleep_result; give(); return result; }
+{
+    if (!worker) return wlan_radio_power_off_confirmed() ? RT_EOK : -RT_ENOSYS;
+    take(); rt_err_t result = sleep_result; give(); return result;
+}
 void wlan_service_resume(void)
 {
     if (!worker) return;
@@ -1731,8 +1760,8 @@ rt_err_t wlan_service_disconnect(void) { return -RT_ENOSYS; }
 rt_err_t wlan_service_forget(const wlan_network_id_t *id) { (void)id; return -RT_ENOSYS; }
 rt_err_t wlan_service_set_autoconnect(bool on) { (void)on; return -RT_ENOSYS; }
 rt_err_t wlan_service_set_band(wlan_band_t band) { (void)band; return -RT_ENOSYS; }
-rt_err_t wlan_service_radio_state(bool *on, bool *connected)
-{ if (!on || !connected) return -RT_EINVAL; *on = *connected = false; return RT_EOK; }
+rt_err_t wlan_service_radio_status(wlan_radio_status_t *out)
+{ if (!out) return -RT_EINVAL; *out = (wlan_radio_status_t){0}; return RT_EOK; }
 rt_err_t wlan_service_snapshot(wlan_snapshot_t *out)
 { if (!out) return -RT_EINVAL; memset(out, 0, sizeof(*out)); return RT_EOK; }
 rt_err_t wlan_service_suspend(void) { return RT_EOK; }
@@ -1762,6 +1791,16 @@ rt_err_t wlan_service_hotspot_deauth(const uint8_t mac[6]) { (void)mac; return -
 rt_err_t wlan_service_hotspot_clients(uint8_t (*macs)[6], unsigned capacity, unsigned *count)
 { (void)macs; (void)capacity; if (!count) return -RT_EINVAL; *count = 0; return -RT_ENOSYS; }
 #endif
+
+rt_err_t wlan_service_radio_state(bool *on, bool *connected)
+{
+    if (!on || !connected) return -RT_EINVAL;
+    wlan_radio_status_t status;
+    rt_err_t result = wlan_service_radio_status(&status);
+    *on = status.enabled;
+    *connected = status.connected;
+    return result;
+}
 
 void wlan_service_snapshot_free(wlan_snapshot_t *out)
 {

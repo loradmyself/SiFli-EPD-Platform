@@ -228,6 +228,10 @@ static unsigned radio_bus_begin(struct rt_mmcsd_host *host, unsigned seen)
         boot_host = host;
         if (board_supply_off || enumerating)
         {
+            /* The SDK cold probe can set up a clock before its first command.
+             * With U13 off no transaction is allowed; first OPEN sets the
+             * minimum clock again after reconnecting the bus. */
+            if (board_supply_off) SET_BIT(SDIO1->CLKCR, SD_CLKCR_STOP_CLK);
             rt_hw_interrupt_enable(level);
             return board_supply_off ? RADIO_BLOCK : RADIO_IGNORE;
         }
@@ -864,6 +868,20 @@ done:
     radio_busy = false;
     rt_exit_critical();
     return result;
+}
+
+bool wlan_radio_power_off_confirmed(void)
+{
+#if WLAN_RADIO_DEEP_SLEEP_SUPPORTED && defined(EPD_BOARD_SF32LB57_EPD)
+    rt_enter_critical();
+    struct radio_snapshot state = radio_snapshot_locked();
+    bool off = !radio_busy && !power_allowed && board_supply_off && radio_stopped(&state) &&
+               rt_pin_read(8) == PIN_LOW && rt_pin_read(9) == PIN_LOW;
+    rt_exit_critical();
+    return off;
+#else
+    return false;
+#endif
 }
 
 rt_err_t wlan_radio_prepare_deep(void)
