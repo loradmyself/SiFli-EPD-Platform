@@ -29,6 +29,7 @@
 #include "ui/platform/epd_power.h"
 #include "boards/board_pm.h"
 #include "ui/launcher.h"
+#include "ui/ui_boot_logo.h"
 #include "ui/ui_navigation.h"
 #include "ui/ui_shell.h"
 #include "ui/ui_control_center.h"
@@ -265,6 +266,9 @@ int main(void)
 
     /* 内部文件系统挂载到 /flash，TF 卡挂载到 /sdcard，并启动热插拔服务。 */
     board_start_filesystem();
+
+    /* 文件系统就绪后先展示开机 logo，再由 launcher 首帧接管。 */
+    ui_boot_logo_show();
 
     system_reset_init();
     if (!system_reset_blocks_apps()) app_installer_init();
